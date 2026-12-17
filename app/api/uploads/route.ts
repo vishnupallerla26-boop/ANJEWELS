@@ -1,9 +1,12 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/adminAuth";
+import {
+  DatabaseUnavailableError,
+  getSupabaseAdmin,
+} from "@/lib/supabaseAdmin";
 
-const UPLOADS_DIR = path.join(process.cwd(), "data", "uploads");
+const BUCKET = "product-images";
 const MAX_SIZE_BYTES = 5 * 1024 * 1024;
 const ALLOWED_EXT: Record<string, string> = {
   "image/jpeg": ".jpg",
@@ -52,17 +55,44 @@ export async function POST(req: Request) {
     );
   }
 
-  const safeBase = file.name
-    .replace(/\.[^.]+$/, "")
+  const safeBase = path
+    .basename(file.name, path.extname(file.name))
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/(^-|-$)/g, "")
     .slice(0, 32);
 
   const filename = `${safeBase || "jewel"}-${Date.now().toString(36)}${ext}`;
-  await fs.mkdir(UPLOADS_DIR, { recursive: true });
-  const buffer = Buffer.from(await file.arrayBuffer());
-  await fs.writeFile(path.join(UPLOADS_DIR, filename), buffer);
 
-  return NextResponse.json({ url: `/api/uploads/${filename}` }, { status: 201 });
+  try {
+    const supabase = getSupabaseAdmin();
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const { error: uploadErr } = await supabase.storage
+      .from(BUCKET)
+      .upload(filename, buffer, {
+        contentType: file.type,
+        upsert: false,
+      });
+
+    if (uploadErr) {
+      return NextResponse.json(
+        { error: `Storage upload failed: ${uploadErr.message}` },
+        { status: 502 }
+      );
+    }
+
+    const { data: urlData } = supabase.storage
+      .from(BUCKET)
+      .getPublicUrl(filename);
+
+    return NextResponse.json({ url: urlData.publicUrl }, { status: 201 });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unexpected error uploading image." },
+      { status: 500 }
+    );
+  }
 }

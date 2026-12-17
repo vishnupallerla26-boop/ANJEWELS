@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/adminAuth";
 import { deleteCoupon, listCoupons, upsertCoupon } from "@/lib/store";
+import { DatabaseUnavailableError } from "@/lib/supabaseAdmin";
 
 export const dynamic = "force-dynamic";
 
@@ -36,17 +37,27 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Coupon value must be positive." }, { status: 400 });
   }
 
-  const coupon = await upsertCoupon({
-    id: typeof body.id === "string" ? body.id : undefined,
-    code,
-    type,
-    value,
-    minOrder: Number.isFinite(minOrder) && minOrder >= 0 ? minOrder : 0,
-    active,
-    description,
-  });
+  try {
+    const coupon = await upsertCoupon({
+      id: typeof body.id === "string" ? body.id : undefined,
+      code,
+      type,
+      value,
+      minOrder: Number.isFinite(minOrder) && minOrder >= 0 ? minOrder : 0,
+      active,
+      description,
+    });
 
-  return NextResponse.json({ coupon }, { status: 201 });
+    return NextResponse.json({ coupon }, { status: 201 });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to save coupon." },
+      { status: 500 }
+    );
+  }
 }
 
 export async function DELETE(req: Request) {
@@ -59,9 +70,19 @@ export async function DELETE(req: Request) {
   if (!id) {
     return NextResponse.json({ error: "Coupon id required." }, { status: 400 });
   }
-  const ok = await deleteCoupon(id);
-  if (!ok) {
-    return NextResponse.json({ error: "Coupon not found." }, { status: 404 });
+  try {
+    const ok = await deleteCoupon(id);
+    if (!ok) {
+      return NextResponse.json({ error: "Coupon not found." }, { status: 404 });
+    }
+    return NextResponse.json({ deleted: true });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to delete coupon." },
+      { status: 500 }
+    );
   }
-  return NextResponse.json({ deleted: true });
 }

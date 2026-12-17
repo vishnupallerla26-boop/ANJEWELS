@@ -1,55 +1,157 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import "server-only";
 import { products as seedProducts, type Product } from "./products";
-
-const DATA_DIR = path.join(process.cwd(), "data");
-const DATA_FILE = path.join(DATA_DIR, "products.json");
+import {
+  DatabaseUnavailableError,
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "./supabaseAdmin";
 
 export const DEFAULT_PRODUCT_IMAGE =
   "https://images.unsplash.com/photo-1611652022419-a9419f74343d?auto=format&fit=crop&w=900&q=85";
 
-let writeQueue: Promise<unknown> = Promise.resolve();
-
-function runSerialized<T>(fn: () => Promise<T>): Promise<T> {
-  const next = writeQueue.then(fn, fn);
-  writeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next;
-}
-
-async function ensureDataFile(): Promise<Product[]> {
-  try {
-    const raw = await fs.readFile(DATA_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {
-    // Initialize catalog storage from seed data on first read
+let warnedCatalogFallback = false;
+function warnCatalogOnce(msg: string) {
+  if (!warnedCatalogFallback) {
+    warnedCatalogFallback = true;
+    console.warn(`[catalog] ${msg}`);
   }
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  await fs.writeFile(DATA_FILE, JSON.stringify(seedProducts, null, 2), "utf8");
-  return [...seedProducts];
 }
 
-async function saveAll(items: Product[]): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const tempFile = `${DATA_FILE}.tmp`;
-  await fs.writeFile(tempFile, JSON.stringify(items, null, 2), "utf8");
-  await fs.rename(tempFile, DATA_FILE);
+type ProductRow = {
+  id: string;
+  name: string;
+  category: string;
+  price: number;
+  compare_at: number | null;
+  image: string;
+  images: unknown;
+  description: string;
+  stock: number;
+  material: string;
+  finish: string;
+  occasion: string;
+  featured: boolean;
+  tag: string | null;
+};
+
+function rowToProduct(row: ProductRow): Product {
+  const gallery = Array.isArray(row.images)
+    ? row.images.filter((x): x is string => typeof x === "string" && x.length > 0)
+    : [];
+  const primary = row.image || gallery[0] || DEFAULT_PRODUCT_IMAGE;
+  return {
+    id: row.id,
+    name: row.name,
+    category: row.category,
+    price: row.price,
+    ...(typeof row.compare_at === "number" && row.compare_at > 0
+      ? { compareAt: row.compare_at }
+      : {}),
+    image: primary,
+    images: gallery.length > 0 ? gallery : [primary],
+    description: row.description,
+    stock: row.stock,
+    material: row.material,
+    finish: row.finish,
+    occasion: row.occasion,
+    featured: row.featured,
+    ...(row.tag ? { tag: row.tag } : {}),
+  };
+}
+
+function productToRow(p: Product): Omit<ProductRow, "created_at"> {
+  return {
+    id: p.id,
+    name: p.name,
+    category: p.category,
+    price: p.price,
+    compare_at: p.compareAt ?? null,
+    image: p.image,
+    images: p.images,
+    description: p.description,
+    stock: p.stock,
+    material: p.material,
+    finish: p.finish,
+    occasion: p.occasion,
+    featured: Boolean(p.featured),
+    tag: p.tag ?? null,
+  };
+}
+
+function normalizeImages(image?: string, images?: string[]): string[] {
+  const list = [
+    ...(image?.trim() ? [image.trim()] : []),
+    ...(images || []).map((x) => x.trim()).filter(Boolean),
+  ];
+  const unique = Array.from(new Set(list));
+  return unique.length > 0 ? unique : [DEFAULT_PRODUCT_IMAGE];
 }
 
 export async function getCatalogProducts(): Promise<Product[]> {
-  return ensureDataFile();
+  if (!isSupabaseAdminConfigured()) {
+    return [...seedProducts];
+  }
+
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from("store_products")
+      .select(
+        "id,name,category,price,compare_at,image,images,description,stock,material,finish,occasion,featured,tag"
+      )
+      .order("created_at", { ascending: false });
+
+    if (error) {
+      warnCatalogOnce(`Supabase read unavailable (${error.message}); using local seed data.`);
+      return [...seedProducts];
+    }
+
+    if (!data || data.length === 0) {
+      const { error: seedErr } = await supabase
+        .from("store_products")
+        .upsert(seedProducts.map(productToRow), {
+          onConflict: "id",
+          ignoreDuplicates: true,
+        });
+      if (seedErr) {
+        warnCatalogOnce(`Seed upsert skipped: ${seedErr.message}`);
+      }
+      return [...seedProducts];
+    }
+
+    return (data as ProductRow[]).map(rowToProduct);
+  } catch (err) {
+    warnCatalogOnce(
+      `Supabase read unavailable (${err instanceof Error ? err.message : "error"}); using local seed data.`
+    );
+    return [...seedProducts];
+  }
 }
 
 export async function getCatalogProductById(
   id: string
 ): Promise<Product | undefined> {
-  const all = await getCatalogProducts();
-  return all.find((p) => p.id === id);
+  if (!isSupabaseAdminConfigured()) {
+    return seedProducts.find((p) => p.id === id);
+  }
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from("store_products")
+      .select(
+        "id,name,category,price,compare_at,image,images,description,stock,material,finish,occasion,featured,tag"
+      )
+      .eq("id", id)
+      .maybeSingle();
+
+    if (error) {
+      console.error("[catalog] getCatalogProductById failed:", error.message);
+      return seedProducts.find((p) => p.id === id);
+    }
+    return data ? rowToProduct(data as ProductRow) : undefined;
+  } catch {
+    return seedProducts.find((p) => p.id === id);
+  }
 }
 
 export type CreateProductInput = {
@@ -68,56 +170,57 @@ export type CreateProductInput = {
   tag?: string;
 };
 
-function normalizeImages(image?: string, images?: string[]): string[] {
-  const list = [
-    ...(image?.trim() ? [image.trim()] : []),
-    ...(images || []).map((x) => x.trim()).filter(Boolean),
-  ];
-  const unique = Array.from(new Set(list));
-  return unique.length > 0 ? unique : [DEFAULT_PRODUCT_IMAGE];
-}
-
 export async function createCatalogProduct(
   input: CreateProductInput
 ): Promise<Product> {
-  return runSerialized(async () => {
-    const all = await ensureDataFile();
-    const slugBase = input.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/(^-|-$)/g, "")
-      .slice(0, 32);
-    const id = `${slugBase || "jewel"}-${Date.now().toString(36)}`;
-    const gallery = normalizeImages(input.image, input.images);
+  const supabase = getSupabaseAdmin();
+  const slugBase = input.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/(^-|-$)/g, "")
+    .slice(0, 32);
+  const id = `${slugBase || "jewel"}-${Date.now().toString(36)}`;
+  const gallery = normalizeImages(input.image, input.images);
 
-    const product: Product = {
-      id,
-      name: input.name.trim(),
-      category: input.category.trim(),
-      price: Math.round(input.price),
-      ...(typeof input.compareAt === "number" && input.compareAt > 0
-        ? { compareAt: Math.round(input.compareAt) }
-        : {}),
-      image: gallery[0],
-      images: gallery,
-      description:
-        input.description?.trim() ||
-        "Handpicked ANJEWELS piece crafted for timeless celebrations.",
-      stock:
-        typeof input.stock === "number" && input.stock >= 0
-          ? Math.round(input.stock)
-          : 10,
-      material: input.material?.trim() || "Premium alloy",
-      finish: input.finish?.trim() || "Gold tone",
-      occasion: input.occasion?.trim() || "Festive & celebration",
-      featured: input.featured ?? true,
-      ...(input.tag?.trim() ? { tag: input.tag.trim().toUpperCase() } : {}),
-    };
+  const product: Product = {
+    id,
+    name: input.name.trim(),
+    category: input.category.trim(),
+    price: Math.round(input.price),
+    ...(typeof input.compareAt === "number" && input.compareAt > 0
+      ? { compareAt: Math.round(input.compareAt) }
+      : {}),
+    image: gallery[0],
+    images: gallery,
+    description:
+      input.description?.trim() ||
+      "Handpicked ANJEWELS piece crafted for timeless celebrations.",
+    stock:
+      typeof input.stock === "number" && input.stock >= 0
+        ? Math.round(input.stock)
+        : 10,
+    material: input.material?.trim() || "Premium alloy",
+    finish: input.finish?.trim() || "Gold tone",
+    occasion: input.occasion?.trim() || "Festive & celebration",
+    featured: input.featured ?? true,
+    ...(input.tag?.trim() ? { tag: input.tag.trim().toUpperCase() } : {}),
+  };
 
-    const next = [product, ...all];
-    await saveAll(next);
-    return product;
-  });
+  const { data, error } = await supabase
+    .from("store_products")
+    .insert(productToRow(product))
+    .select(
+      "id,name,category,price,compare_at,image,images,description,stock,material,finish,occasion,featured,tag"
+    )
+    .single();
+
+  if (error || !data) {
+    throw new DatabaseUnavailableError(
+      `Failed to save jewel to database: ${error?.message || "unknown error"}`
+    );
+  }
+
+  return rowToProduct(data as ProductRow);
 }
 
 export type UpdateProductInput = Partial<CreateProductInput>;
@@ -126,108 +229,130 @@ export async function updateCatalogProduct(
   id: string,
   patch: UpdateProductInput
 ): Promise<Product | null> {
-  return runSerialized(async () => {
-    const all = await ensureDataFile();
-    const index = all.findIndex((p) => p.id === id);
-    if (index === -1) return null;
+  const supabase = getSupabaseAdmin();
+  const { data: existingRow, error: fetchErr } = await supabase
+    .from("store_products")
+    .select(
+      "id,name,category,price,compare_at,image,images,description,stock,material,finish,occasion,featured,tag"
+    )
+    .eq("id", id)
+    .maybeSingle();
 
-    const existing = all[index];
-    let nextImages = existing.images;
-    let nextPrimary = existing.image;
+  if (fetchErr) {
+    throw new DatabaseUnavailableError(
+      `Database read failed: ${fetchErr.message}`
+    );
+  }
+  if (!existingRow) return null;
 
-    if (patch.images !== undefined || patch.image !== undefined) {
-      const gallery = normalizeImages(
-        patch.image !== undefined ? patch.image : existing.image,
-        patch.images !== undefined
-          ? patch.images
-          : existing.images.filter((img) => img !== existing.image)
-      );
-      nextImages = gallery;
-      nextPrimary = gallery[0];
-    }
+  const existing = rowToProduct(existingRow as ProductRow);
+  let nextImages = existing.images;
+  let nextPrimary = existing.image;
 
-    const updated: Product = {
-      ...existing,
-      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
-      ...(patch.category !== undefined
-        ? { category: patch.category.trim() }
-        : {}),
-      ...(patch.price !== undefined ? { price: Math.round(patch.price) } : {}),
-      ...(patch.description !== undefined
-        ? { description: patch.description.trim() }
-        : {}),
-      ...(patch.stock !== undefined
-        ? { stock: Math.max(0, Math.round(patch.stock)) }
-        : {}),
-      ...(patch.material !== undefined
-        ? { material: patch.material.trim() }
-        : {}),
-      ...(patch.finish !== undefined ? { finish: patch.finish.trim() } : {}),
-      ...(patch.occasion !== undefined
-        ? { occasion: patch.occasion.trim() }
-        : {}),
-      ...(patch.featured !== undefined ? { featured: patch.featured } : {}),
-      image: nextPrimary,
-      images: nextImages,
-    };
+  if (patch.images !== undefined || patch.image !== undefined) {
+    const gallery = normalizeImages(
+      patch.image !== undefined ? patch.image : existing.image,
+      patch.images !== undefined
+        ? patch.images
+        : existing.images.filter((img) => img !== existing.image)
+    );
+    nextImages = gallery;
+    nextPrimary = gallery[0];
+  }
 
-    if (patch.compareAt !== undefined) {
-      if (patch.compareAt && patch.compareAt > 0) {
-        updated.compareAt = Math.round(patch.compareAt);
-      } else {
-        delete updated.compareAt;
-      }
-    }
+  const nextTag =
+    patch.tag !== undefined
+      ? patch.tag.trim().toUpperCase() || null
+      : existing.tag || null;
 
-    if (patch.tag !== undefined) {
-      const trimmedTag = patch.tag.trim();
-      if (trimmedTag) {
-        updated.tag = trimmedTag.toUpperCase();
-      } else {
-        delete updated.tag;
-      }
-    }
+  const nextCompareAt =
+    patch.compareAt !== undefined
+      ? patch.compareAt && patch.compareAt > 0
+        ? Math.round(patch.compareAt)
+        : null
+      : existing.compareAt ?? null;
 
-    all[index] = updated;
-    await saveAll(all);
-    return updated;
-  });
+  const updatePayload = {
+    name: patch.name !== undefined ? patch.name.trim() : existing.name,
+    category:
+      patch.category !== undefined ? patch.category.trim() : existing.category,
+    price:
+      patch.price !== undefined ? Math.round(patch.price) : existing.price,
+    compare_at: nextCompareAt,
+    image: nextPrimary,
+    images: nextImages,
+    description:
+      patch.description !== undefined
+        ? patch.description.trim()
+        : existing.description,
+    stock:
+      patch.stock !== undefined
+        ? Math.max(0, Math.round(patch.stock))
+        : existing.stock,
+    material:
+      patch.material !== undefined ? patch.material.trim() : existing.material,
+    finish: patch.finish !== undefined ? patch.finish.trim() : existing.finish,
+    occasion:
+      patch.occasion !== undefined ? patch.occasion.trim() : existing.occasion,
+    featured:
+      patch.featured !== undefined ? patch.featured : Boolean(existing.featured),
+    tag: nextTag,
+    updated_at: new Date().toISOString(),
+  };
+
+  const { data, error } = await supabase
+    .from("store_products")
+    .update(updatePayload)
+    .eq("id", id)
+    .select(
+      "id,name,category,price,compare_at,image,images,description,stock,material,finish,occasion,featured,tag"
+    )
+    .single();
+
+  if (error || !data) {
+    throw new DatabaseUnavailableError(
+      `Failed to update jewel: ${error?.message || "unknown error"}`
+    );
+  }
+
+  return rowToProduct(data as ProductRow);
 }
 
 export async function deleteCatalogProduct(id: string): Promise<boolean> {
-  return runSerialized(async () => {
-    const all = await ensureDataFile();
-    const filtered = all.filter((p) => p.id !== id);
-    if (filtered.length === all.length) return false;
-    await saveAll(filtered);
-    return true;
-  });
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_products")
+    .delete()
+    .eq("id", id)
+    .select("id");
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to delete jewel: ${error.message}`
+    );
+  }
+  return Boolean(data && data.length > 0);
 }
 
 export async function deductCatalogStock(
   lineItems: { productId: string; quantity: number }[]
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  return runSerialized(async () => {
-    const all = await ensureDataFile();
-    for (const item of lineItems) {
-      const found = all.find((p) => p.id === item.productId);
-      if (!found) {
-        return { ok: false, error: "One of the items is no longer available." };
-      }
-      if (found.stock < item.quantity) {
-        return {
-          ok: false,
-          error: `Only ${found.stock} unit(s) available for ${found.name}.`,
-        };
-      }
-    }
-    for (const item of lineItems) {
-      const found = all.find((p) => p.id === item.productId);
-      if (found) {
-        found.stock = Math.max(0, found.stock - item.quantity);
-      }
-    }
-    await saveAll(all);
-    return { ok: true };
+  const supabase = getSupabaseAdmin();
+  const { error } = await supabase.rpc("deduct_store_stock", {
+    p_items: lineItems,
   });
+
+  if (error) {
+    const msg = error.message || "";
+    if (
+      msg.includes("available") ||
+      msg.includes("Invalid order item")
+    ) {
+      return { ok: false, error: msg };
+    }
+    throw new DatabaseUnavailableError(
+      `Failed to reserve stock in database: ${msg}`
+    );
+  }
+  return { ok: true };
 }

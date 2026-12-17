@@ -8,7 +8,7 @@ export async function GET(req: Request) {
   if (!auth.ok) {
     return NextResponse.json(
       { isAdmin: false, error: auth.error },
-      { status: auth.status }
+      { status: auth.status === 401 ? 401 : 200 }
     );
   }
   return NextResponse.json({ isAdmin: true, email: auth.email });

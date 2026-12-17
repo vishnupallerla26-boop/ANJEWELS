@@ -1,5 +1,9 @@
-import fs from "node:fs/promises";
-import path from "node:path";
+import "server-only";
+import {
+  DatabaseUnavailableError,
+  getSupabaseAdmin,
+  isSupabaseAdminConfigured,
+} from "./supabaseAdmin";
 
 export type OrderStatus =
   | "pending_payment"
@@ -87,15 +91,13 @@ export type ContactInquiry = {
   createdAt: string;
 };
 
-type StoreData = {
-  orders: OrderRecord[];
-  coupons: CouponRecord[];
-  subscribers: NewsletterSubscriber[];
-  inquiries: ContactInquiry[];
-};
-
-const DATA_DIR = path.join(process.cwd(), "data");
-const STORE_FILE = path.join(DATA_DIR, "store.json");
+let warnedStoreFallback = false;
+function warnStoreOnce(msg: string) {
+  if (!warnedStoreFallback) {
+    warnedStoreFallback = true;
+    console.warn(`[store] ${msg}`);
+  }
+}
 
 const DEFAULT_COUPONS: CouponRecord[] = [
   {
@@ -127,51 +129,149 @@ const DEFAULT_COUPONS: CouponRecord[] = [
   },
 ];
 
-let storeQueue: Promise<unknown> = Promise.resolve();
+type CouponRow = {
+  id: string;
+  code: string;
+  type: "percent" | "flat";
+  value: number;
+  min_order: number;
+  active: boolean;
+  description: string;
+};
 
-function runStoreSerialized<T>(fn: () => Promise<T>): Promise<T> {
-  const next = storeQueue.then(fn, fn);
-  storeQueue = next.then(
-    () => undefined,
-    () => undefined
-  );
-  return next;
+type OrderItemRow = {
+  product_id: string;
+  product_name: string;
+  category: string;
+  image: string;
+  unit_price: number;
+  quantity: number;
+};
+
+type OrderEventRow = {
+  status: OrderStatus;
+  note: string;
+  created_at: string;
+};
+
+type OrderRow = {
+  id: string;
+  order_number: string;
+  user_id: string | null;
+  status: OrderStatus;
+  subtotal: number;
+  discount: number;
+  shipping: number;
+  total: number;
+  coupon_code: string | null;
+  payment_method: OrderRecord["paymentMethod"];
+  razorpay_order_id: string | null;
+  razorpay_payment_id: string | null;
+  shipping_address: ShippingAddress;
+  tracking_number: string | null;
+  tracking_url: string | null;
+  notification_status: {
+    whatsappReady?: boolean;
+    emailReceiptPrepared?: boolean;
+  } | null;
+  created_at: string;
+  updated_at: string;
+  store_order_items?: OrderItemRow[];
+  store_order_events?: OrderEventRow[];
+};
+
+const ORDER_SELECT =
+  "id,order_number,user_id,status,subtotal,discount,shipping,total,coupon_code,payment_method,razorpay_order_id,razorpay_payment_id,shipping_address,tracking_number,tracking_url,notification_status,created_at,updated_at,store_order_items(product_id,product_name,category,image,unit_price,quantity),store_order_events(status,note,created_at)";
+
+function rowToCoupon(row: CouponRow): CouponRecord {
+  return {
+    id: row.id,
+    code: row.code,
+    type: row.type,
+    value: row.value,
+    minOrder: row.min_order,
+    active: row.active,
+    description: row.description,
+  };
 }
 
-async function readStore(): Promise<StoreData> {
-  try {
-    const raw = await fs.readFile(STORE_FILE, "utf8");
-    const parsed = JSON.parse(raw);
-    return {
-      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
-      coupons: Array.isArray(parsed.coupons)
-        ? parsed.coupons
-        : [...DEFAULT_COUPONS],
-      subscribers: Array.isArray(parsed.subscribers) ? parsed.subscribers : [],
-      inquiries: Array.isArray(parsed.inquiries) ? parsed.inquiries : [],
-    };
-  } catch {
-    const initial: StoreData = {
-      orders: [],
-      coupons: [...DEFAULT_COUPONS],
-      subscribers: [],
-      inquiries: [],
-    };
-    await writeStore(initial);
-    return initial;
-  }
-}
+function rowToOrder(row: OrderRow): OrderRecord {
+  const events = (row.store_order_events || [])
+    .slice()
+    .sort((a, b) => a.created_at.localeCompare(b.created_at))
+    .map((ev) => ({
+      status: ev.status,
+      note: ev.note,
+      createdAt: ev.created_at,
+    }));
 
-async function writeStore(data: StoreData): Promise<void> {
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  const temp = `${STORE_FILE}.tmp`;
-  await fs.writeFile(temp, JSON.stringify(data, null, 2), "utf8");
-  await fs.rename(temp, STORE_FILE);
+  const items: OrderItem[] = (row.store_order_items || []).map((it) => ({
+    productId: it.product_id,
+    productName: it.product_name,
+    category: it.category,
+    image: it.image,
+    unitPrice: it.unit_price,
+    quantity: it.quantity,
+  }));
+
+  return {
+    id: row.id,
+    orderNumber: row.order_number,
+    ...(row.user_id ? { userId: row.user_id } : {}),
+    status: row.status,
+    items,
+    subtotal: row.subtotal,
+    discount: row.discount,
+    shipping: row.shipping,
+    total: row.total,
+    ...(row.coupon_code ? { couponCode: row.coupon_code } : {}),
+    paymentMethod: row.payment_method,
+    ...(row.razorpay_order_id ? { razorpayOrderId: row.razorpay_order_id } : {}),
+    ...(row.razorpay_payment_id
+      ? { razorpayPaymentId: row.razorpay_payment_id }
+      : {}),
+    shippingAddress: row.shipping_address,
+    ...(row.tracking_number ? { trackingNumber: row.tracking_number } : {}),
+    ...(row.tracking_url ? { trackingUrl: row.tracking_url } : {}),
+    notificationStatus: {
+      whatsappReady: Boolean(row.notification_status?.whatsappReady),
+      emailReceiptPrepared: Boolean(
+        row.notification_status?.emailReceiptPrepared
+      ),
+    },
+    events,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 export async function listCoupons(): Promise<CouponRecord[]> {
-  const store = await readStore();
-  return store.coupons;
+  if (!isSupabaseAdminConfigured()) {
+    return [...DEFAULT_COUPONS];
+  }
+  try {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from("store_coupons")
+      .select("id,code,type,value,min_order,active,description")
+      .order("created_at", { ascending: true });
+
+    if (error) {
+      warnStoreOnce(`Supabase coupons read unavailable (${error.message}); using default coupons.`);
+      return [...DEFAULT_COUPONS];
+    }
+
+    if (!data || data.length === 0) {
+      return [...DEFAULT_COUPONS];
+    }
+
+    return (data as CouponRow[]).map(rowToCoupon);
+  } catch (err) {
+    warnStoreOnce(
+      `Supabase coupons read unavailable (${err instanceof Error ? err.message : "error"}); using default coupons.`
+    );
+    return [...DEFAULT_COUPONS];
+  }
 }
 
 export async function validateCoupon(
@@ -185,8 +285,26 @@ export async function validateCoupon(
   if (!code) {
     return { valid: false, error: "Enter a coupon code." };
   }
-  const store = await readStore();
-  const coupon = store.coupons.find((c) => c.code === code);
+
+  let coupon: CouponRecord | undefined;
+  if (!isSupabaseAdminConfigured()) {
+    coupon = DEFAULT_COUPONS.find((c) => c.code === code);
+  } else {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase
+      .from("store_coupons")
+      .select("id,code,type,value,min_order,active,description")
+      .eq("code", code)
+      .maybeSingle();
+
+    if (error) {
+      console.error("[store] validateCoupon DB error:", error.message);
+      coupon = DEFAULT_COUPONS.find((c) => c.code === code);
+    } else if (data) {
+      coupon = rowToCoupon(data as CouponRow);
+    }
+  }
+
   if (!coupon || !coupon.active) {
     return { valid: false, error: "Invalid or inactive coupon code." };
   }
@@ -207,46 +325,61 @@ export async function validateCoupon(
 export async function upsertCoupon(
   input: Omit<CouponRecord, "id"> & { id?: string }
 ): Promise<CouponRecord> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const code = input.code.trim().toUpperCase();
-    const existingIdx = store.coupons.findIndex(
-      (c) => (input.id && c.id === input.id) || c.code === code
+  const supabase = getSupabaseAdmin();
+  const code = input.code.trim().toUpperCase();
+
+  let existingId = input.id;
+  if (!existingId) {
+    const { data: byCode } = await supabase
+      .from("store_coupons")
+      .select("id")
+      .eq("code", code)
+      .maybeSingle();
+    if (byCode?.id) existingId = byCode.id;
+  }
+
+  const record: CouponRow = {
+    id: existingId || `c-${Date.now().toString(36)}`,
+    code,
+    type: input.type,
+    value: Math.max(1, Math.round(input.value)),
+    min_order: Math.max(0, Math.round(input.minOrder || 0)),
+    active: input.active,
+    description:
+      input.description.trim() ||
+      (input.type === "percent"
+        ? `${input.value}% off`
+        : `₹${input.value} off`),
+  };
+
+  const { data, error } = await supabase
+    .from("store_coupons")
+    .upsert(record, { onConflict: "id" })
+    .select("id,code,type,value,min_order,active,description")
+    .single();
+
+  if (error || !data) {
+    throw new DatabaseUnavailableError(
+      `Failed to save coupon: ${error?.message || "unknown error"}`
     );
-
-    const record: CouponRecord = {
-      id: existingIdx >= 0 ? store.coupons[existingIdx].id : `c-${Date.now().toString(36)}`,
-      code,
-      type: input.type,
-      value: Math.max(1, Math.round(input.value)),
-      minOrder: Math.max(0, Math.round(input.minOrder || 0)),
-      active: input.active,
-      description:
-        input.description.trim() ||
-        (input.type === "percent"
-          ? `${input.value}% off`
-          : `₹${input.value} off`),
-    };
-
-    if (existingIdx >= 0) {
-      store.coupons[existingIdx] = record;
-    } else {
-      store.coupons.unshift(record);
-    }
-    await writeStore(store);
-    return record;
-  });
+  }
+  return rowToCoupon(data as CouponRow);
 }
 
 export async function deleteCoupon(id: string): Promise<boolean> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const next = store.coupons.filter((c) => c.id !== id);
-    if (next.length === store.coupons.length) return false;
-    store.coupons = next;
-    await writeStore(store);
-    return true;
-  });
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_coupons")
+    .delete()
+    .eq("id", id)
+    .select("id");
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to delete coupon: ${error.message}`
+    );
+  }
+  return Boolean(data && data.length > 0);
 }
 
 export function calculateShipping(subtotalAfterDiscount: number): number {
@@ -254,30 +387,86 @@ export function calculateShipping(subtotalAfterDiscount: number): number {
 }
 
 export async function createOrderRecord(
-  input: Omit<OrderRecord, "id" | "orderNumber" | "events" | "createdAt" | "updatedAt">
+  input: Omit<
+    OrderRecord,
+    "id" | "orderNumber" | "events" | "createdAt" | "updatedAt"
+  >
 ): Promise<OrderRecord> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const seq = 1001 + store.orders.length;
-    const now = new Date().toISOString();
-    const record: OrderRecord = {
-      ...input,
-      id: `ord-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-      orderNumber: `ANJ-${seq}`,
-      events: [
-        {
-          status: input.status,
-          note: "Order initiated. Awaiting online payment confirmation.",
-          createdAt: now,
-        },
-      ],
-      createdAt: now,
-      updatedAt: now,
-    };
-    store.orders.unshift(record);
-    await writeStore(store);
-    return record;
+  const supabase = getSupabaseAdmin();
+
+  let orderNumber = `ANJ-${Date.now().toString(36).toUpperCase()}`;
+  const { data: seqNum, error: seqErr } = await supabase.rpc(
+    "next_anj_order_number"
+  );
+  if (!seqErr && typeof seqNum === "string" && seqNum) {
+    orderNumber = seqNum;
+  }
+
+  const now = new Date().toISOString();
+  const id = `ord-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 6)}`;
+
+  const { error: orderErr } = await supabase.from("store_orders").insert({
+    id,
+    order_number: orderNumber,
+    user_id: input.userId ?? null,
+    status: input.status,
+    subtotal: input.subtotal,
+    discount: input.discount,
+    shipping: input.shipping,
+    total: input.total,
+    coupon_code: input.couponCode ?? null,
+    payment_method: input.paymentMethod,
+    razorpay_order_id: input.razorpayOrderId ?? null,
+    razorpay_payment_id: input.razorpayPaymentId ?? null,
+    shipping_address: input.shippingAddress,
+    tracking_number: input.trackingNumber ?? null,
+    tracking_url: input.trackingUrl ?? null,
+    notification_status: input.notificationStatus,
+    created_at: now,
+    updated_at: now,
   });
+
+  if (orderErr) {
+    throw new DatabaseUnavailableError(
+      `Failed to create order: ${orderErr.message}`
+    );
+  }
+
+  const itemRows = input.items.map((it) => ({
+    order_id: id,
+    product_id: it.productId,
+    product_name: it.productName,
+    category: it.category,
+    image: it.image,
+    unit_price: it.unitPrice,
+    quantity: it.quantity,
+  }));
+
+  const { error: itemsErr } = await supabase
+    .from("store_order_items")
+    .insert(itemRows);
+
+  const { error: eventErr } = await supabase.from("store_order_events").insert({
+    order_id: id,
+    status: input.status,
+    note: "Order initiated. Awaiting online payment confirmation.",
+    created_at: now,
+  });
+
+  if (itemsErr || eventErr) {
+    await supabase.from("store_orders").delete().eq("id", id);
+    throw new DatabaseUnavailableError(
+      `Failed to save order details: ${itemsErr?.message || eventErr?.message}`
+    );
+  }
+
+  const hydrated = await getOrderById(id);
+  if (!hydrated) {
+    throw new DatabaseUnavailableError("Order created but could not be read back.");
+  }
+  return hydrated;
 }
 
 export async function markOrderPaid(
@@ -288,32 +477,52 @@ export async function markOrderPaid(
     paymentMethod?: OrderRecord["paymentMethod"];
   }
 ): Promise<OrderRecord | null> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const order = store.orders.find((o) => o.id === orderId);
-    if (!order) return null;
-    const now = new Date().toISOString();
-    order.status = "paid";
-    order.razorpayPaymentId = paymentInfo.razorpayPaymentId;
-    if (paymentInfo.razorpayOrderId) {
-      order.razorpayOrderId = paymentInfo.razorpayOrderId;
-    }
-    if (paymentInfo.paymentMethod) {
-      order.paymentMethod = paymentInfo.paymentMethod;
-    }
-    order.notificationStatus = {
-      whatsappReady: true,
-      emailReceiptPrepared: Boolean(order.shippingAddress.email),
-    };
-    order.events.push({
+  const supabase = getSupabaseAdmin();
+  const existing = await getOrderById(orderId);
+  if (!existing) return null;
+
+  const now = new Date().toISOString();
+  const notificationStatus = {
+    whatsappReady: true,
+    emailReceiptPrepared: Boolean(existing.shippingAddress.email),
+  };
+
+  const { error: updErr } = await supabase
+    .from("store_orders")
+    .update({
       status: "paid",
-      note: `Online payment verified (${paymentInfo.razorpayPaymentId}).`,
-      createdAt: now,
-    });
-    order.updatedAt = now;
-    await writeStore(store);
-    return order;
+      razorpay_payment_id: paymentInfo.razorpayPaymentId,
+      ...(paymentInfo.razorpayOrderId
+        ? { razorpay_order_id: paymentInfo.razorpayOrderId }
+        : {}),
+      ...(paymentInfo.paymentMethod
+        ? { payment_method: paymentInfo.paymentMethod }
+        : {}),
+      notification_status: notificationStatus,
+      updated_at: now,
+    })
+    .eq("id", orderId);
+
+  if (updErr) {
+    throw new DatabaseUnavailableError(
+      `Failed to confirm payment: ${updErr.message}`
+    );
+  }
+
+  const { error: evErr } = await supabase.from("store_order_events").insert({
+    order_id: orderId,
+    status: "paid",
+    note: `Online payment verified (${paymentInfo.razorpayPaymentId}).`,
+    created_at: now,
   });
+
+  if (evErr) {
+    throw new DatabaseUnavailableError(
+      `Payment recorded but event log failed: ${evErr.message}`
+    );
+  }
+
+  return (await getOrderById(orderId)) ?? null;
 }
 
 export async function updateOrderStatus(
@@ -325,52 +534,138 @@ export async function updateOrderStatus(
     trackingUrl?: string;
   }
 ): Promise<OrderRecord | null> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const order = store.orders.find((o) => o.id === orderId);
-    if (!order) return null;
-    const now = new Date().toISOString();
-    order.status = patch.status;
-    if (patch.trackingNumber !== undefined) {
-      order.trackingNumber = patch.trackingNumber.trim() || undefined;
-    }
-    if (patch.trackingUrl !== undefined) {
-      order.trackingUrl = patch.trackingUrl.trim() || undefined;
-    }
-    order.events.push({
-      status: patch.status,
-      note:
-        patch.note?.trim() ||
-        `Order marked as ${patch.status.replace("_", " ")}.`,
-      createdAt: now,
-    });
-    order.updatedAt = now;
-    await writeStore(store);
-    return order;
+  const supabase = getSupabaseAdmin();
+  const existing = await getOrderById(orderId);
+  if (!existing) return null;
+
+  const now = new Date().toISOString();
+  const updateFields: Record<string, unknown> = {
+    status: patch.status,
+    updated_at: now,
+  };
+  if (patch.trackingNumber !== undefined) {
+    updateFields.tracking_number = patch.trackingNumber.trim() || null;
+  }
+  if (patch.trackingUrl !== undefined) {
+    updateFields.tracking_url = patch.trackingUrl.trim() || null;
+  }
+
+  const { error: updErr } = await supabase
+    .from("store_orders")
+    .update(updateFields)
+    .eq("id", orderId);
+
+  if (updErr) {
+    throw new DatabaseUnavailableError(
+      `Failed to update order status: ${updErr.message}`
+    );
+  }
+
+  const { error: evErr } = await supabase.from("store_order_events").insert({
+    order_id: orderId,
+    status: patch.status,
+    note:
+      patch.note?.trim() ||
+      `Order marked as ${patch.status.replace("_", " ")}.`,
+    created_at: now,
   });
+
+  if (evErr) {
+    throw new DatabaseUnavailableError(
+      `Failed to append order event: ${evErr.message}`
+    );
+  }
+
+  return (await getOrderById(orderId)) ?? null;
 }
 
 export async function listOrders(): Promise<OrderRecord[]> {
-  const store = await readStore();
-  return store.orders;
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_orders")
+    .select(ORDER_SELECT)
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to load orders: ${error.message}`
+    );
+  }
+  return ((data || []) as OrderRow[]).map(rowToOrder);
 }
 
-export async function getOrderById(id: string): Promise<OrderRecord | undefined> {
-  const store = await readStore();
-  return store.orders.find((o) => o.id === id);
+export async function listOrdersForUser(
+  userId: string,
+  email?: string
+): Promise<OrderRecord[]> {
+  const supabase = getSupabaseAdmin();
+  const normalizedEmail = (email || "").trim().toLowerCase();
+
+  let query = supabase
+    .from("store_orders")
+    .select(ORDER_SELECT)
+    .order("created_at", { ascending: false });
+
+  if (normalizedEmail) {
+    query = query.or(
+      `user_id.eq.${userId},shipping_address->>email.ilike.${normalizedEmail}`
+    );
+  } else {
+    query = query.eq("user_id", userId);
+  }
+
+  const { data, error } = await query;
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to load your orders: ${error.message}`
+    );
+  }
+  return ((data || []) as OrderRow[]).map(rowToOrder);
+}
+
+export async function getOrderById(
+  id: string
+): Promise<OrderRecord | undefined> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_orders")
+    .select(ORDER_SELECT)
+    .eq("id", id)
+    .maybeSingle();
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to load order: ${error.message}`
+    );
+  }
+  return data ? rowToOrder(data as OrderRow) : undefined;
 }
 
 export async function findOrderForTracking(
   orderNumber: string,
   contact?: string
 ): Promise<OrderRecord | undefined> {
-  const store = await readStore();
+  const supabase = getSupabaseAdmin();
   const num = orderNumber.trim().toUpperCase();
-  const found = store.orders.find((o) => o.orderNumber.toUpperCase() === num);
-  if (!found) return undefined;
+  const { data, error } = await supabase
+    .from("store_orders")
+    .select(ORDER_SELECT)
+    .ilike("order_number", num)
+    .maybeSingle();
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to look up order: ${error.message}`
+    );
+  }
+  if (!data) return undefined;
+
+  const found = rowToOrder(data as OrderRow);
   if (!contact?.trim()) return found;
   const c = contact.trim().toLowerCase();
-  const phoneMatch = found.shippingAddress.phone.replace(/\D/g, "").endsWith(c.replace(/\D/g, ""));
+  const phoneMatch = found.shippingAddress.phone
+    .replace(/\D/g, "")
+    .endsWith(c.replace(/\D/g, ""));
   const emailMatch = found.shippingAddress.email.toLowerCase() === c;
   return phoneMatch || emailMatch ? found : undefined;
 }
@@ -378,29 +673,83 @@ export async function findOrderForTracking(
 export async function addSubscriber(
   email: string
 ): Promise<{ alreadySubscribed: boolean; subscriber: NewsletterSubscriber }> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const normalized = email.trim().toLowerCase();
-    const existing = store.subscribers.find(
-      (s) => s.email.toLowerCase() === normalized
+  const supabase = getSupabaseAdmin();
+  const normalized = email.trim().toLowerCase();
+
+  const { data: existing, error: findErr } = await supabase
+    .from("store_subscribers")
+    .select("id,email,subscribed_at")
+    .eq("email", normalized)
+    .maybeSingle();
+
+  if (findErr) {
+    throw new DatabaseUnavailableError(
+      `Failed to check subscription: ${findErr.message}`
     );
-    if (existing) {
-      return { alreadySubscribed: true, subscriber: existing };
-    }
-    const subscriber: NewsletterSubscriber = {
-      id: `sub-${Date.now().toString(36)}`,
-      email: normalized,
-      subscribedAt: new Date().toISOString(),
+  }
+
+  if (existing) {
+    return {
+      alreadySubscribed: true,
+      subscriber: {
+        id: existing.id,
+        email: existing.email,
+        subscribedAt: existing.subscribed_at,
+      },
     };
-    store.subscribers.unshift(subscriber);
-    await writeStore(store);
-    return { alreadySubscribed: false, subscriber };
-  });
+  }
+
+  const now = new Date().toISOString();
+  const id = `sub-${Date.now().toString(36)}-${Math.random()
+    .toString(36)
+    .slice(2, 5)}`;
+
+  const { data: inserted, error: insErr } = await supabase
+    .from("store_subscribers")
+    .insert({ id, email: normalized, subscribed_at: now })
+    .select("id,email,subscribed_at")
+    .single();
+
+  if (insErr) {
+    if (insErr.code === "23505") {
+      return {
+        alreadySubscribed: true,
+        subscriber: { id, email: normalized, subscribedAt: now },
+      };
+    }
+    throw new DatabaseUnavailableError(
+      `Failed to subscribe: ${insErr.message}`
+    );
+  }
+
+  return {
+    alreadySubscribed: false,
+    subscriber: {
+      id: inserted.id,
+      email: inserted.email,
+      subscribedAt: inserted.subscribed_at,
+    },
+  };
 }
 
 export async function listSubscribers(): Promise<NewsletterSubscriber[]> {
-  const store = await readStore();
-  return store.subscribers;
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_subscribers")
+    .select("id,email,subscribed_at")
+    .order("subscribed_at", { ascending: false });
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to load subscribers: ${error.message}`
+    );
+  }
+
+  return (data || []).map((row) => ({
+    id: row.id,
+    email: row.email,
+    subscribedAt: row.subscribed_at,
+  }));
 }
 
 export async function addInquiry(input: {
@@ -409,23 +758,58 @@ export async function addInquiry(input: {
   phone?: string;
   message: string;
 }): Promise<ContactInquiry> {
-  return runStoreSerialized(async () => {
-    const store = await readStore();
-    const inquiry: ContactInquiry = {
-      id: `inq-${Date.now().toString(36)}`,
+  const supabase = getSupabaseAdmin();
+  const now = new Date().toISOString();
+  const id = `inq-${Date.now().toString(36)}`;
+
+  const { data, error } = await supabase
+    .from("store_inquiries")
+    .insert({
+      id,
       name: input.name.trim(),
       email: input.email.trim(),
-      phone: input.phone?.trim() || undefined,
+      phone: input.phone?.trim() || null,
       message: input.message.trim(),
-      createdAt: new Date().toISOString(),
-    };
-    store.inquiries.unshift(inquiry);
-    await writeStore(store);
-    return inquiry;
-  });
+      created_at: now,
+    })
+    .select("id,name,email,phone,message,created_at")
+    .single();
+
+  if (error || !data) {
+    throw new DatabaseUnavailableError(
+      `Failed to save inquiry: ${error?.message || "unknown error"}`
+    );
+  }
+
+  return {
+    id: data.id,
+    name: data.name,
+    email: data.email,
+    ...(data.phone ? { phone: data.phone } : {}),
+    message: data.message,
+    createdAt: data.created_at,
+  };
 }
 
 export async function listInquiries(): Promise<ContactInquiry[]> {
-  const store = await readStore();
-  return store.inquiries;
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from("store_inquiries")
+    .select("id,name,email,phone,message,created_at")
+    .order("created_at", { ascending: false });
+
+  if (error) {
+    throw new DatabaseUnavailableError(
+      `Failed to load inquiries: ${error.message}`
+    );
+  }
+
+  return (data || []).map((row) => ({
+    id: row.id,
+    name: row.name,
+    email: row.email,
+    ...(row.phone ? { phone: row.phone } : {}),
+    message: row.message,
+    createdAt: row.created_at,
+  }));
 }

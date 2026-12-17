@@ -1,15 +1,7 @@
-import fs from "node:fs/promises";
 import path from "node:path";
 import { NextResponse } from "next/server";
 
-const UPLOADS_DIR = path.join(process.cwd(), "data", "uploads");
-const MIME_BY_EXT: Record<string, string> = {
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".png": "image/png",
-  ".webp": "image/webp",
-  ".gif": "image/gif",
-};
+const BUCKET = "product-images";
 
 export async function GET(
   _req: Request,
@@ -17,26 +9,18 @@ export async function GET(
 ) {
   const { name } = await params;
   const safeName = path.basename(name);
-  if (safeName !== name || safeName.includes("..")) {
+  if (!safeName || safeName !== name || safeName.includes("..")) {
     return NextResponse.json({ error: "Invalid filename." }, { status: 400 });
   }
 
-  const ext = path.extname(safeName).toLowerCase();
-  const contentType = MIME_BY_EXT[ext];
-  if (!contentType) {
-    return NextResponse.json({ error: "Unsupported file." }, { status: 404 });
+  const baseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim();
+  if (!baseUrl) {
+    return NextResponse.json(
+      { error: "Storage URL not configured." },
+      { status: 503 }
+    );
   }
 
-  try {
-    const file = await fs.readFile(path.join(UPLOADS_DIR, safeName));
-    return new NextResponse(file, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Cache-Control": "public, max-age=31536000, immutable",
-      },
-    });
-  } catch {
-    return NextResponse.json({ error: "Not found." }, { status: 404 });
-  }
+  const publicUrl = `${baseUrl}/storage/v1/object/public/${BUCKET}/${encodeURIComponent(safeName)}`;
+  return NextResponse.redirect(publicUrl, 302);
 }

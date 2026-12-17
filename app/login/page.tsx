@@ -38,7 +38,8 @@ export default function Login() {
           const res = await fetch("/api/admin/me", {
             headers: { Authorization: `Bearer ${session.access_token}` },
           });
-          if (active) setIsAdmin(res.ok);
+          const meData = await res.json().catch(() => ({ isAdmin: false }));
+          if (active) setIsAdmin(Boolean(res.ok && meData.isAdmin));
         } catch {
           if (active) setIsAdmin(false);
         }
@@ -58,8 +59,9 @@ export default function Login() {
         fetch("/api/admin/me", {
           headers: { Authorization: `Bearer ${session.access_token}` },
         })
-          .then((r) => {
-            if (active) setIsAdmin(r.ok);
+          .then(async (r) => {
+            const meData = await r.json().catch(() => ({ isAdmin: false }));
+            if (active) setIsAdmin(Boolean(r.ok && meData.isAdmin));
           })
           .catch(() => {
             if (active) setIsAdmin(false);

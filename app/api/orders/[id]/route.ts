@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/adminAuth";
 import { updateOrderStatus, type OrderStatus } from "@/lib/store";
+import { DatabaseUnavailableError } from "@/lib/supabaseAdmin";
 
 const ALLOWED_STATUSES: OrderStatus[] = [
   "pending_payment",
@@ -34,18 +35,28 @@ export async function PATCH(
     return NextResponse.json({ error: "Invalid order status." }, { status: 400 });
   }
 
-  const updated = await updateOrderStatus(id, {
-    status,
-    note: typeof body.note === "string" ? body.note : undefined,
-    trackingNumber:
-      typeof body.trackingNumber === "string" ? body.trackingNumber : undefined,
-    trackingUrl:
-      typeof body.trackingUrl === "string" ? body.trackingUrl : undefined,
-  });
+  try {
+    const updated = await updateOrderStatus(id, {
+      status,
+      note: typeof body.note === "string" ? body.note : undefined,
+      trackingNumber:
+        typeof body.trackingNumber === "string" ? body.trackingNumber : undefined,
+      trackingUrl:
+        typeof body.trackingUrl === "string" ? body.trackingUrl : undefined,
+    });
 
-  if (!updated) {
-    return NextResponse.json({ error: "Order not found." }, { status: 404 });
+    if (!updated) {
+      return NextResponse.json({ error: "Order not found." }, { status: 404 });
+    }
+
+    return NextResponse.json({ order: updated });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to update order." },
+      { status: 500 }
+    );
   }
-
-  return NextResponse.json({ order: updated });
 }

@@ -6,6 +6,7 @@ import {
   updateCatalogProduct,
   type UpdateProductInput,
 } from "@/lib/catalog";
+import { DatabaseUnavailableError } from "@/lib/supabaseAdmin";
 
 export const dynamic = "force-dynamic";
 
@@ -96,18 +97,28 @@ export async function PATCH(
   if (typeof body.tag === "string") patch.tag = body.tag;
   if (typeof body.featured === "boolean") patch.featured = body.featured;
 
-  const updated = await updateCatalogProduct(id, patch);
-  if (!updated) {
-    return NextResponse.json({ error: "Jewel not found." }, { status: 404 });
+  try {
+    const updated = await updateCatalogProduct(id, patch);
+    if (!updated) {
+      return NextResponse.json({ error: "Jewel not found." }, { status: 404 });
+    }
+
+    revalidatePath("/");
+    revalidatePath("/admin");
+    revalidatePath("/search");
+    revalidatePath("/category/[slug]", "page");
+    revalidatePath("/product/[id]", "page");
+
+    return NextResponse.json({ product: updated });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to update jewel." },
+      { status: 500 }
+    );
   }
-
-  revalidatePath("/");
-  revalidatePath("/admin");
-  revalidatePath("/search");
-  revalidatePath("/category/[slug]", "page");
-  revalidatePath("/product/[id]", "page");
-
-  return NextResponse.json({ product: updated });
 }
 
 export async function DELETE(
@@ -120,16 +131,26 @@ export async function DELETE(
   }
 
   const { id } = await params;
-  const deleted = await deleteCatalogProduct(id);
-  if (!deleted) {
-    return NextResponse.json({ error: "Jewel not found." }, { status: 404 });
+  try {
+    const deleted = await deleteCatalogProduct(id);
+    if (!deleted) {
+      return NextResponse.json({ error: "Jewel not found." }, { status: 404 });
+    }
+
+    revalidatePath("/");
+    revalidatePath("/admin");
+    revalidatePath("/search");
+    revalidatePath("/category/[slug]", "page");
+    revalidatePath("/product/[id]", "page");
+
+    return NextResponse.json({ deleted: true });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to delete jewel." },
+      { status: 500 }
+    );
   }
-
-  revalidatePath("/");
-  revalidatePath("/admin");
-  revalidatePath("/search");
-  revalidatePath("/category/[slug]", "page");
-  revalidatePath("/product/[id]", "page");
-
-  return NextResponse.json({ deleted: true });
 }

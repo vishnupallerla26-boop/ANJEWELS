@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/adminAuth";
 import { verifyCustomerRequest } from "@/lib/userAuth";
 import { getCatalogProducts } from "@/lib/catalog";
+import { DatabaseUnavailableError } from "@/lib/supabaseAdmin";
 import {
   calculateShipping,
   createOrderRecord,
@@ -21,13 +22,22 @@ export async function GET(req: Request) {
     return NextResponse.json({ error: auth.error }, { status: auth.status });
   }
 
-  const [orders, subscribers, inquiries] = await Promise.all([
-    listOrders(),
-    listSubscribers(),
-    listInquiries(),
-  ]);
-
-  return NextResponse.json({ orders, subscribers, inquiries });
+  try {
+    const [orders, subscribers, inquiries] = await Promise.all([
+      listOrders(),
+      listSubscribers(),
+      listInquiries(),
+    ]);
+    return NextResponse.json({ orders, subscribers, inquiries });
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to load admin orders." },
+      { status: 500 }
+    );
+  }
 }
 
 export async function POST(req: Request) {
@@ -153,44 +163,54 @@ export async function POST(req: Request) {
     }
   }
 
-  const order = await createOrderRecord({
-    userId: userAuth.userId,
-    status: "pending_payment",
-    items: orderItems,
-    subtotal,
-    discount,
-    shipping: shippingFee,
-    total,
-    couponCode: appliedCoupon,
-    paymentMethod: razorpayEnabled ? "razorpay" : paymentMethod,
-    razorpayOrderId,
-    shippingAddress: {
-      name,
-      phone,
-      email,
-      line1,
-      line2: line2 || undefined,
-      city,
-      state,
-      pincode,
-    },
-    notificationStatus: {
-      whatsappReady: false,
-      emailReceiptPrepared: false,
-    },
-  });
-
-  return NextResponse.json(
-    {
-      order,
-      razorpay: {
-        enabled: razorpayEnabled,
-        keyId: razorpayEnabled ? keyId : undefined,
-        orderId: razorpayOrderId,
-        amount: total * 100,
-        currency: "INR",
+  try {
+    const order = await createOrderRecord({
+      userId: userAuth.userId,
+      status: "pending_payment",
+      items: orderItems,
+      subtotal,
+      discount,
+      shipping: shippingFee,
+      total,
+      couponCode: appliedCoupon,
+      paymentMethod: razorpayEnabled ? "razorpay" : paymentMethod,
+      razorpayOrderId,
+      shippingAddress: {
+        name,
+        phone,
+        email,
+        line1,
+        line2: line2 || undefined,
+        city,
+        state,
+        pincode,
       },
-    },
-    { status: 201 }
-  );
+      notificationStatus: {
+        whatsappReady: false,
+        emailReceiptPrepared: false,
+      },
+    });
+
+    return NextResponse.json(
+      {
+        order,
+        razorpay: {
+          enabled: razorpayEnabled,
+          keyId: razorpayEnabled ? keyId : undefined,
+          orderId: razorpayOrderId,
+          amount: total * 100,
+          currency: "INR",
+        },
+      },
+      { status: 201 }
+    );
+  } catch (err) {
+    if (err instanceof DatabaseUnavailableError) {
+      return NextResponse.json({ error: err.message }, { status: err.status });
+    }
+    return NextResponse.json(
+      { error: "Unable to create order." },
+      { status: 500 }
+    );
+  }
 }
