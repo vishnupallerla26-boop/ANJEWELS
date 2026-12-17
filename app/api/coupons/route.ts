@@ -36,6 +36,12 @@ export async function POST(req: Request) {
   if (!Number.isFinite(value) || value <= 0) {
     return NextResponse.json({ error: "Coupon value must be positive." }, { status: 400 });
   }
+  if (type === "percent" && value > 100) {
+    return NextResponse.json(
+      { error: "Percentage discount cannot exceed 100%." },
+      { status: 400 }
+    );
+  }
 
   try {
     const coupon = await upsertCoupon({

@@ -675,6 +675,7 @@ export default function AdminClient({
   }
 
   async function handleToggleCoupon(c: CouponRecord) {
+    clearMessages();
     const token = await refreshSessionToken();
     if (!token) return;
     const res = await fetch("/api/coupons", {
@@ -685,22 +686,32 @@ export default function AdminClient({
       },
       body: JSON.stringify({ ...c, active: !c.active }),
     });
-    if (res.ok) {
-      const data = await res.json();
-      setCoupons((prev) => prev.map((x) => (x.id === c.id ? data.coupon : x)));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setErrorMsg(data.error || "Failed to update coupon.");
+      return;
     }
+    setCoupons((prev) => prev.map((x) => (x.id === c.id ? data.coupon : x)));
+    setStatusMsg(
+      `${data.coupon.code} is now ${data.coupon.active ? "active" : "paused"}.`
+    );
   }
 
   async function handleDeleteCoupon(id: string) {
+    clearMessages();
     const token = await refreshSessionToken();
     if (!token) return;
     const res = await fetch(`/api/coupons?id=${encodeURIComponent(id)}`, {
       method: "DELETE",
       headers: { Authorization: `Bearer ${token}` },
     });
-    if (res.ok) {
-      setCoupons((prev) => prev.filter((c) => c.id !== id));
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setErrorMsg(data.error || "Failed to delete coupon.");
+      return;
     }
+    setCoupons((prev) => prev.filter((c) => c.id !== id));
+    setStatusMsg("Coupon deleted.");
   }
 
   async function handleSignOut() {

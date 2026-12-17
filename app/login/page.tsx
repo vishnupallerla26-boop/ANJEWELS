@@ -112,10 +112,28 @@ export default function Login() {
         const { data, error } = await supabase.auth.signUp({
           email: trimmedEmail,
           password,
+          options: {
+            data: { role: "customer" },
+          },
         });
         if (error) {
           setErrorMsg(error.message);
           return;
+        }
+        if (data.user) {
+          await fetch("/api/auth/register-profile", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              ...(data.session?.access_token
+                ? { Authorization: `Bearer ${data.session.access_token}` }
+                : {}),
+            },
+            body: JSON.stringify({
+              userId: data.user.id,
+              email: trimmedEmail,
+            }),
+          }).catch(() => undefined);
         }
         if (data.session) {
           setInfoMsg("Account created and signed in.");

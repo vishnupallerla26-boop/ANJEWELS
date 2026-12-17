@@ -290,18 +290,27 @@ export async function validateCoupon(
   if (!isSupabaseAdminConfigured()) {
     coupon = DEFAULT_COUPONS.find((c) => c.code === code);
   } else {
-    const supabase = getSupabaseAdmin();
-    const { data, error } = await supabase
-      .from("store_coupons")
-      .select("id,code,type,value,min_order,active,description")
-      .eq("code", code)
-      .maybeSingle();
+    try {
+      const supabase = getSupabaseAdmin();
+      const { data, error } = await supabase
+        .from("store_coupons")
+        .select("id,code,type,value,min_order,active,description")
+        .eq("code", code)
+        .maybeSingle();
 
-    if (error) {
-      console.error("[store] validateCoupon DB error:", error.message);
+      if (error) {
+        warnStoreOnce(
+          `Supabase coupon validation unavailable (${error.message}); using default coupons.`
+        );
+        coupon = DEFAULT_COUPONS.find((c) => c.code === code);
+      } else if (data) {
+        coupon = rowToCoupon(data as CouponRow);
+      }
+    } catch (err) {
+      warnStoreOnce(
+        `Supabase coupon validation unavailable (${err instanceof Error ? err.message : "error"}); using default coupons.`
+      );
       coupon = DEFAULT_COUPONS.find((c) => c.code === code);
-    } else if (data) {
-      coupon = rowToCoupon(data as CouponRow);
     }
   }
 

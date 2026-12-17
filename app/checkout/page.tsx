@@ -105,18 +105,15 @@ export default function CheckoutPage() {
     };
   }, [router]);
 
-  const afterDiscount = Math.max(0, subtotal - discount);
-  const shipping = afterDiscount >= 1999 || afterDiscount === 0 ? 0 : 99;
-  const total = afterDiscount + shipping;
-
-  async function applyCoupon(e: React.FormEvent) {
-    e.preventDefault();
+  const applyCouponCode = async (rawCode: string, currentSubtotal: number) => {
+    const trimmed = rawCode.trim();
+    if (!trimmed) return;
     setCouponMsg("");
     setCouponErr(false);
     const res = await fetch("/api/coupons/validate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code: couponInput, subtotal }),
+      body: JSON.stringify({ code: trimmed, subtotal: currentSubtotal }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -129,6 +126,24 @@ export default function CheckoutPage() {
     setDiscount(data.discount);
     setAppliedCoupon(data.coupon.code);
     setCouponMsg(`Applied ${data.coupon.code} (−${money(data.discount)}).`);
+  };
+
+  useEffect(() => {
+    const urlCoupon = new URLSearchParams(window.location.search).get("coupon");
+    if (urlCoupon && subtotal > 0 && !appliedCoupon) {
+      setCouponInput(urlCoupon);
+      applyCouponCode(urlCoupon, subtotal);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subtotal]);
+
+  const afterDiscount = Math.max(0, subtotal - discount);
+  const shipping = afterDiscount >= 1999 || afterDiscount === 0 ? 0 : 99;
+  const total = afterDiscount + shipping;
+
+  async function applyCoupon(e: React.FormEvent) {
+    e.preventDefault();
+    await applyCouponCode(couponInput, subtotal);
   }
 
   async function completeVerification(payload: Record<string, unknown>) {
